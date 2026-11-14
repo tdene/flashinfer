@@ -18,6 +18,7 @@
 // MAX_WINDOW constexprs that the header's function templates rely on.
 #include "checkpointing_ssu_config.inc"
 #include <flashinfer/mamba/checkpointing_ssu.cuh>
+#include <flashinfer/mamba/checkpointing_ssu_rows.cuh>
 #include <flashinfer/mamba/launch_checkpointing_ssu.cuh>
 // clang-format on
 #include <limits>
@@ -60,7 +61,13 @@ void checkpointing_ssu(
     Optional<TensorView> cb_old,       // two-kernel: bf16 (batch, nheads, 32, K_old/2) fragA-native
     int64_t precompute_heads_per_cta,  // two-kernel PRECOMPUTE: heads per CTA (0 = heuristic)
     int64_t main_pipeline_stages,      // two-kernel MAIN: pipeline depth (0 = heuristic)
-    int64_t main_ctas_per_sm) {        // two-kernel MAIN: grid cap (0 = heuristic)
+    int64_t main_ctas_per_sm,          // two-kernel MAIN: grid cap (0 = heuristic)
+    // Rows path (fp32 state, one token per step)
+    Optional<TensorView> rows_scratch,  // rows path: f32 (batch, nheads, 32); selects it
+    bool zero_pad_output,               // rows path: zero the output of padded rows
+    int64_t rows_ctas_per_sm,           // rows MAIN: resident CTAs per SM (0 = default)
+    int64_t rows_prefetch_rows,         // rows MAIN: state rows in flight per lane (0 = default)
+    Optional<TensorView> rows_fold_mask) {  // rows path: int32 (cache,), slots to fold early
 
   bool const is_varlen = cu_seqlens.has_value();
 
@@ -632,6 +639,46 @@ void checkpointing_ssu(
   // Launch
   ffi::CUDADeviceGuard device_guard(state.device().device_id);
   const cudaStream_t stream = get_stream(state.device());
+
+  // Rows path: fp32 state, one token per step, fp32 arithmetic end to end.
+  if (rows_scratch.has_value()) {
+    auto const& scratch = rows_scratch.value();
+    CHECK_CUDA(scratch);
+    CHECK_DIM(3, scratch);
+    CHECK_CONTIGUOUS(scratch);
+    FLASHINFER_CHECK(scratch.dtype().code == kDLFloat && scratch.dtype().bits == 32,
+                     "rows_scratch must be float32");
+    FLASHINFER_CHECK(scratch.size(0) >= batch && scratch.size(1) == nheads && scratch.size(2) == 32,
+                     "rows_scratch must be (>=batch, nheads, 32), got (", scratch.size(0), ", ",
+                     scratch.size(1), ", ", scratch.size(2), ")");
+    FLASHINFER_CHECK(!cb_scaled.has_value() && !cumAdt_vec.has_value() && !cb_old.has_value(),
+                     "rows_scratch and the two-kernel scratch trio are mutually exclusive");
+    FLASHINFER_CHECK(
+        !is_varlen && d_split == 1 && !state_scale.has_value() && !rand_seed.has_value(),
+        "the rows path takes dense single-token input with d_split=1 and neither "
+        "state_scale nor rand_seed");
+    FLASHINFER_CHECK(rows_ctas_per_sm >= 0 && rows_prefetch_rows >= 0,
+                     "rows_ctas_per_sm and rows_prefetch_rows must be >= 0");
+    p.rows_scratch = const_cast<void*>(scratch.data_ptr());
+    p.zero_pad_output = zero_pad_output ? 1 : 0;
+    if (rows_fold_mask.has_value()) {
+      auto const& mask = rows_fold_mask.value();
+      CHECK_CUDA(mask);
+      CHECK_DIM(1, mask);
+      CHECK_CONTIGUOUS(mask);
+      FLASHINFER_CHECK(mask.size(0) == state_cache_size && mask.dtype().code == kDLInt &&
+                           mask.dtype().bits == 32,
+                       "rows_fold_mask must be int32 of shape (state_cache_size,)");
+      p.rows_fold_mask = const_cast<void*>(mask.data_ptr());
+    }
+    launchCheckpointingSsuRows<input_t, dt_t, weight_t, matrixA_t, state_t, stateIndex_t>(
+        p, static_cast<int>(rows_ctas_per_sm), static_cast<int>(rows_prefetch_rows), stream);
+    return;
+  }
+  FLASHINFER_CHECK(!rows_fold_mask.has_value() && !zero_pad_output && rows_ctas_per_sm == 0 &&
+                       rows_prefetch_rows == 0,
+                   "rows_fold_mask, zero_pad_output, rows_ctas_per_sm and rows_prefetch_rows need "
+                   "the rows path (rows_scratch)");
 
   launchCheckpointingSsu<input_t, dt_t, weight_t, matrixA_t, state_t, stateIndex_t, state_scale_t>(
       p, static_cast<int>(precompute_heads_per_cta), static_cast<int>(main_pipeline_stages),

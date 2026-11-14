@@ -177,6 +177,7 @@ def gen_checkpointing_ssu_module(
     for filename in [
         "checkpointing_ssu.cu",
         "checkpointing_ssu_kernel_inst.cu",
+        "checkpointing_ssu_rows_kernel_inst.cu",
         "checkpointing_ssu_jit_binding.cu",
     ]:
         src_path = jit_env.FLASHINFER_CSRC_DIR / filename
@@ -186,8 +187,14 @@ def gen_checkpointing_ssu_module(
             source = f.read()
         write_if_different(dest_path, source)
 
+    cuda_cflags = _arch_flags() + (extra_cuda_cflags or [])
     return gen_jit_spec(
         uri,
         source_paths,
-        extra_cuda_cflags=_arch_flags() + (extra_cuda_cflags or []),
+        extra_cuda_cflags=cuda_cflags,
+        # The rows kernels do their exp / log / softplus with the library functions: naming the
+        # source here drops the module-wide -use_fast_math for it.
+        extra_cuda_cflags_by_source={
+            gen_directory / "checkpointing_ssu_rows_kernel_inst.cu": cuda_cflags
+        },
     )
