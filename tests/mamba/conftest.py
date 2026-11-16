@@ -1075,8 +1075,10 @@ def pytest_collection_modifyitems(config, items):
     if config.getoption("--collect-only"):
         return
 
+    # The variants above are test_checkpointing_ssu.py's: the rows tests
+    # (test_checkpointing_ssu_rows.py) build other modules and do not count.
     n_checkpointing = sum(
-        1 for item in items if "test_checkpointing_ssu" in item.nodeid
+        1 for item in items if "test_checkpointing_ssu.py" in item.nodeid
     )
     if n_checkpointing < _PREWARM_MIN_TESTS:
         return

@@ -17,6 +17,7 @@ limitations under the License.
 from .cake_selective_state_update import cake_selective_state_update
 from .selective_state_update import selective_state_update
 from .checkpointing_ssu import (
+    allocate_checkpointing_ssu_rows_scratch,
     allocate_checkpointing_ssu_scratch,
     checkpointing_ssu,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "selective_state_update",
     "checkpointing_ssu",
     "allocate_checkpointing_ssu_scratch",
+    "allocate_checkpointing_ssu_rows_scratch",
     "replayssm_materialize",
     "causal_conv1d_fn",
     "causal_conv1d_update",

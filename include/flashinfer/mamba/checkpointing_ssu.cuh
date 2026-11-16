@@ -171,6 +171,16 @@ struct CheckpointingSsuParams {
   // Appended last, like the scratch above, so earlier fields keep their offsets.
   int64_t ring_start_stride{1};
   int64_t prev_num_accepted_stride{1};
+
+  // ── Rows path (fp32 state, one token, fp32 arithmetic; kernel_checkpointing_ssu_rows.cuh) ──
+  // Non-null selects it.  Caller-provided like the scratch above; the precompute writes
+  // 32 floats per (row, head), the main reads them.  Appended last, like the fields above.
+  void* __restrict__ rows_scratch{nullptr};  // f32 (batch, nheads, 32)
+  // Rows path only: store zeros to the output of padded rows instead of leaving it untouched.
+  int32_t zero_pad_output{0};
+  // Rows path: optional int32 (state_cache_size,) mask of slots to fold early, i.e. this step
+  // although their ring is not full yet (it must hold at least one token).
+  void* __restrict__ rows_fold_mask{nullptr};
 };
 
 }  // namespace flashinfer::mamba::checkpointing

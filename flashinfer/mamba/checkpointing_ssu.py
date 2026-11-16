@@ -162,6 +162,21 @@ def allocate_checkpointing_ssu_scratch(
     return cb_scaled, cumAdt_vec, cb_old
 
 
+def allocate_checkpointing_ssu_rows_scratch(
+    batch_size: int,
+    num_heads: int,
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Allocate CUDA-graph-safe scratch for the rows path (``algorithm="rows"``).
+
+    The two kernels of a call hand their per-(row, head) coefficients and a work counter
+    through it, so calls that can run at the same time (different streams) need one each.
+    """
+    if batch_size <= 0 or num_heads <= 0:
+        raise ValueError("batch_size and num_heads must be positive")
+    return torch.empty(batch_size, num_heads, 32, dtype=torch.float32, device=device)
+
+
 def _prepare_checkpointing_ssu_profile_inputs(inputs: list[Any]) -> list[Any]:
     """Install valid cache indices and a deterministic mixed replay history."""
     state = inputs[0]  # state
@@ -525,6 +540,11 @@ class CheckpointingSSURunner(TunableRunner):
             precompute_heads_per_cta,
             main_pipeline_stages,
             main_ctas_per_sm,
+            None,  # rows_scratch
+            False,  # zero_pad_output
+            0,  # rows_ctas_per_sm
+            0,  # rows_prefetch_rows
+            None,  # rows_fold_mask
         )
 
 
@@ -777,6 +797,11 @@ def checkpointing_ssu(
     cb_old: Optional[torch.Tensor] = None,
     precompute_heads_per_cta: int = 0,
     algorithm: str = "auto",
+    rows_scratch: Optional[torch.Tensor] = None,
+    zero_pad_output: bool = False,
+    rows_ctas_per_sm: int = 0,
+    rows_prefetch_rows: int = 0,
+    rows_fold_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Checkpointing SSU with MTP replay using matmul-based parallel token processing.
 
@@ -852,7 +877,15 @@ def checkpointing_ssu(
         launcher's co-residency heuristic; >0 overrides it and must be on the
         ``HEADS_PER_GROUP >> k`` halving chain.  Tuning knob — two-kernel path only.
     algorithm : str
-        Kernel selection: ``"auto"`` (default), ``"monolith"``, or ``"two-kernel"``.
+        Kernel selection: ``"auto"`` (default), ``"monolith"``, ``"two-kernel"``, or
+        ``"rows"``.  ``"rows"`` is for float32 state with one token per step
+        (``x.size(1) == 1``) and bfloat16 activations: every product that reaches the
+        state or the output is a float32 multiply-add on exactly widened operands, where
+        the tensor-core paths narrow a float32 state to bfloat16 for the readout and round
+        the scaled fold operand and the C.B coefficients to bfloat16.  It needs
+        ``rows_scratch`` and takes neither ``cu_seqlens``, ``state_scale``, ``rand_seed``
+        nor the two-kernel scratch trio.  ``"auto"`` selects it when ``rows_scratch`` is
+        passed.
         With the scratch trio and no explicit tuning knobs, ``"auto"`` uses
         FlashInfer's cached autotuner tactic, which may be monolithic or
         two-kernel. Inside an ``autotune(True)`` context, it profiles monolithic
@@ -872,6 +905,9 @@ def checkpointing_ssu(
         the upstream (e.g. conv1d) and signal the downstream kernel.
         Caller's responsibility: upstream/downstream kernels must also be
         PDL-paired for the wait/signal to have effect.  Defaults to False.
+        On the rows path only the downstream signal applies: its main kernel reads state
+        before it waits for its precompute kernel, so the precompute starts when every
+        kernel before it has ended.
     cb_scaled : Optional[torch.Tensor]
         Pre-allocated input-dtype (same as ``x``) scratch for the precomputed
         new-token CB matrix, fragment-native layout
@@ -893,6 +929,27 @@ def checkpointing_ssu(
         K_old = next_multiple_of_8(max_window) — the m16n8k{K_old} MMA
         A-fragment consumed on the no-write (replay) path, stored as
         [warp lane, register].  Must be provided iff ``cb_scaled`` is.
+    rows_scratch : Optional[torch.Tensor]
+        Pre-allocated float32 scratch of shape (batch, nheads, 32) for the rows path
+        (see :func:`allocate_checkpointing_ssu_rows_scratch`).  Rewritten by every call;
+        calls on one stream may share one, calls on different streams must not.
+    zero_pad_output : bool
+        Rows path: store zeros to ``out`` for rows whose slot is ``pad_slot_id``.  By
+        default (as on the other paths) those rows of ``out`` are left untouched.
+    rows_ctas_per_sm : int
+        Rows path tuning knob: blocks per SM of the persistent main kernel, each of which
+        decodes a (row, head) unit of its own, then claims units from a shared counter
+        (0 = default, 8, which is also the most: a larger value runs as 8).
+    rows_prefetch_rows : int
+        Rows path tuning knob: state rows in flight per lane, 1, 2 or 4 (0 = default: the
+        deepest the shape allows, 2 at most with ``z``).
+    rows_fold_mask : Optional[torch.Tensor]
+        Rows path: contiguous int32 tensor of shape (state_cache_size,).  A request whose
+        slot's entry is non-zero and whose ring holds at least one token is folded on this
+        step although the ring is not full (an early fold), which lets a caller spread the
+        folds of its requests over the steps.  The tracker then advances as on any fold:
+        ``ring_start += prev_num_accepted_tokens`` (mod the ring length) and
+        ``prev_num_accepted_tokens = 1``.
 
     Returns
     -------
@@ -1019,9 +1076,113 @@ def checkpointing_ssu(
             f"cumAdt_vec set={cumAdt_vec is not None}, cb_old set={cb_old is not None}"
         )
     nheads = state.size(1)
-    assert algorithm in ("auto", "monolith", "two-kernel"), (
-        f"algorithm must be one of 'auto', 'monolith', 'two-kernel'; got {algorithm!r}"
+    assert algorithm in ("auto", "monolith", "two-kernel", "rows"), (
+        "algorithm must be one of 'auto', 'monolith', 'two-kernel', 'rows'; "
+        f"got {algorithm!r}"
     )
+    if algorithm == "rows" or (algorithm == "auto" and rows_scratch is not None):
+        if rows_scratch is None:
+            raise ValueError("algorithm='rows' requires rows_scratch")
+        if scratch_provided:
+            raise ValueError(
+                "rows_scratch and the two-kernel scratch trio are mutually exclusive"
+            )
+        if (
+            state.dtype != torch.float32
+            or x.dtype != torch.bfloat16
+            or npredicted != 1
+            or cu_seqlens is not None
+            or rand_seed is not None
+            or d_split not in (None, 1)
+        ):
+            raise ValueError(
+                "the rows path takes float32 state, bfloat16 activations, one token per "
+                "step, dense input, d_split 1 and no rand_seed; got "
+                f"state {state.dtype}, x {x.dtype}, T={npredicted}"
+            )
+        if dim not in (64, 128) or dstate not in (64, 128, 256):
+            # The rows kernels are built into the same JIT module as the tensor-core
+            # kernels, which only build for these head dims.
+            raise ValueError(
+                "the rows path takes head dim 64 or 128 and dstate 64, 128 or 256; got "
+                f"dim={dim}, dstate={dstate}"
+            )
+        ngroups = B.size(-2)
+        assert nheads % ngroups == 0, (
+            f"nheads ({nheads}) must be divisible by ngroups ({ngroups})"
+        )
+        if D is not None and dt_bias is not None:
+            assert D.dtype == dt_bias.dtype, (
+                f"D.dtype ({D.dtype}) and dt_bias.dtype ({dt_bias.dtype}) must match"
+            )
+        module = _get_module(
+            state.dtype,
+            x.dtype,
+            dt.dtype,
+            D.dtype
+            if D is not None
+            else (dt_bias.dtype if dt_bias is not None else dt.dtype),
+            A.dtype,
+            state_batch_indices.dtype
+            if state_batch_indices is not None
+            else torch.int32,
+            None,
+            dim,
+            dstate,
+            npredicted,
+            max_window,
+            nheads // ngroups,
+            ngroups,
+            0,
+            enable_pdl,
+        )
+        module.checkpointing_ssu(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            out,
+            x_cache,
+            B_cache,
+            dt_cache,
+            ring_start,
+            prev_num_accepted_tokens,
+            D,
+            z,
+            dt_bias,
+            dt_softplus,
+            state_batch_indices,
+            pad_slot_id,
+            None,  # state_scale
+            None,  # rand_seed
+            1,  # d_split
+            None,  # cu_seqlens
+            None,  # cb_scaled
+            None,  # cumAdt_vec
+            None,  # cb_old
+            0,  # precompute_heads_per_cta
+            0,  # main_pipeline_stages
+            0,  # main_ctas_per_sm
+            rows_scratch,
+            zero_pad_output,
+            rows_ctas_per_sm,
+            rows_prefetch_rows,
+            rows_fold_mask,
+        )
+        return out
+    if (
+        rows_scratch is not None
+        or rows_fold_mask is not None
+        or zero_pad_output
+        or rows_ctas_per_sm != 0
+        or rows_prefetch_rows != 0
+    ):
+        raise ValueError(
+            "rows_scratch, rows_fold_mask, zero_pad_output, rows_ctas_per_sm and "
+            f"rows_prefetch_rows are only used by algorithm='rows', got {algorithm!r}"
+        )
     algorithm_int = {
         "auto": _ALGORITHM_AUTO,
         "monolith": _ALGORITHM_MONOLITH,
