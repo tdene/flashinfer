@@ -50,7 +50,13 @@ void checkpointing_ssu(
     Optional<TensorView> cb_old,       // two-kernel scratch: bf16 (batch, nheads, 32, K_old/2)
     int64_t precompute_heads_per_cta,  // two-kernel PRECOMPUTE: heads per CTA (0 = heuristic)
     int64_t main_pipeline_stages,      // two-kernel MAIN: pipeline depth (0 = heuristic)
-    int64_t main_ctas_per_sm);         // two-kernel MAIN: grid cap (0 = heuristic)
+    int64_t main_ctas_per_sm,          // two-kernel MAIN: grid cap (0 = heuristic)
+    // Rows path (fp32 state, one token per step)
+    Optional<TensorView> rows_scratch,     // rows path: f32 (batch, nheads, 32); selects it
+    bool zero_pad_output,                  // rows path: zero the output of padded rows
+    int64_t rows_ctas_per_sm,              // rows MAIN: resident CTAs per SM (0 = default)
+    int64_t rows_prefetch_rows,            // rows MAIN: state rows in flight per lane (0 = default)
+    Optional<TensorView> rows_fold_mask);  // rows path: int32 (cache,), slots to fold early
 
 }  // namespace flashinfer::mamba::checkpointing
 
