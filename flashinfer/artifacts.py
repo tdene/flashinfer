@@ -170,7 +170,7 @@ class CheckSumHash:
         "f53552f4c10c58b222162cd56f62eda24ae967aed88a955ea6b07be7416cbddc"
     )
     TRTLLM_GEN_BMM: str = (
-        "f00c6aa3a29da7c4235425697bf5920059aec1326de932c5dc41dce548e620ef"
+        "b85e763099b152640b7f29197094c73e36b6269238dc2a28663306fbd595de70"
     )
     DEEPGEMM: str = "09e961d4e3852a6cf81b3482d0604c09dcb1f69c1b7936f535c9ee2f53335184"
     TRTLLM_GEN_GEMM: str = (
