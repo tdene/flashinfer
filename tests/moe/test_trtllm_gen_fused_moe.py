@@ -4870,3 +4870,382 @@ def test_routed_moe_num_active_tokens_rejections(quant, bad_count, message):
     case = _routed_num_active_tokens_case(quant, 64, 40)
     with pytest.raises(ValueError, match=message):
         _routed_call(case, torch.bfloat16, num_active_tokens=bad_count(case["count"]))
+
+
+# The bf16 call forms Megatron's glue uses (clamped activation, device count, unpacked routing, caller-owned
+# workspace): carried from the branch the kernel was measured on (43178c4e1); the pull request's file lacks them.
+from flashinfer.fused_moe import trtllm_fused_moe_workspace_size  # noqa: E402
+
+
+def _bf16_num_active_tokens_weights(
+    hidden_states,
+    gemm1_weights,
+    gemm2_weights,
+    routing_logits,
+    permute_info,
+    top_k,
+    local_slice,
+    cache_permute_indices,
+):
+    """Kernel keywords for the local experts' weights in the BF16 device token count tests."""
+    num_experts, intermediate_size, hidden_size = gemm1_weights.shape  # non-gated
+    # Shuffled BlockMajorK weights, the layout the bf16 entry requires; shuffling is
+    # per expert, so the local slice is taken afterwards.
+    moe_impl = BF16Moe()
+    moe_impl._cache_permute_indices = cache_permute_indices
+    args = moe_args(
+        hidden_states.shape[0],
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        top_k,
+        8,
+        hidden_states,
+        None,
+        None,
+        routing_logits,
+        gemm1_weights,
+        None,
+        None,
+        gemm2_weights,
+        None,
+        None,
+        permute_info,
+        False,
+        ActivationType.Relu2,
+    )
+    static_data = moe_impl.prepare_static_weights_for_kernel(
+        None,
+        args,
+        gemm1_weights,
+        gemm2_weights,
+        hidden_size,
+        intermediate_size,
+        num_experts,
+        {"use_shuffled_weight": True, "layout": WeightLayout.BlockMajorK},
+    )
+    return dict(
+        gemm1_weights=static_data["gemm1_weights"][local_slice].contiguous(),
+        gemm2_weights=static_data["gemm2_weights"][local_slice].contiguous(),
+        use_shuffled_weight=True,
+        weight_layout=WeightLayout.BlockMajorK.value,
+    )
+
+
+def _bf16_clamped_relu2_num_active_tokens_case(
+    num_tokens,
+    num_active,
+    cache_permute_indices,
+    *,
+    unpacked=False,
+    padding_rows=(),
+):
+    """A routed BF16 ClampedRelu2 case for the device token count with an analytic result: 64
+    experts with 16 local on this rank, top-k 8, FC1 = 0.5 I, FC2 = 0.25 I and one clamp limit
+    per local expert, so a row is the sum over its local experts of
+    weight * 0.25 * (limit * tanh(relu(0.5 x) / limit))^2. Rows at or beyond ``num_active``
+    carry a stale local id; the last live row routes only to remote experts; every id of a
+    row of ``padding_rows`` is -1. With ``unpacked`` the routing is the pair of int32 ids and
+    fp32 weights, and the weights keep their fp32 values; otherwise it is packed with bf16
+    weights. Returns (call, reference, count, clamp_limit): ``call(output)`` runs the bounded
+    kernel into ``output``, or into a new pre-filled output when given its dtype, and carries
+    the routing as ``call.topk_ids`` and ``call.expert_weights``; ``reference()`` is the
+    analytic result of every row under the current limits and routing."""
+    torch.manual_seed(0)
+    device = torch.device("cuda:0")
+    hidden_size, intermediate_size, num_experts, top_k = 512, 512, 64, 8
+    local_expert_offset, local_num_experts = 16, 16
+
+    # The exact values of test_trtllm_gen_routed_activation_parity: they span the clamp's
+    # linear and saturated ranges, and scaled identities make each GEMM one exact product.
+    values = torch.tensor([-4, 0, 0.5, 1, 2, 4, 8, 32], device=device)
+    hidden_states = (
+        values.repeat_interleave(hidden_size // values.numel())
+        .repeat(num_tokens, 1)
+        .to(torch.bfloat16)
+    )
+    eye = torch.eye(hidden_size, device=device, dtype=torch.bfloat16)
+    clamp_limit = (1 + torch.arange(local_num_experts, device=device) % 4).float()
+    kernel_kwargs = _bf16_num_active_tokens_weights(
+        hidden_states,
+        (0.5 * eye).repeat(local_num_experts, 1, 1),
+        (0.25 * eye).repeat(local_num_experts, 1, 1),
+        None,  # routing_logits: the routing is precomputed
+        None,  # permute_info
+        top_k,
+        slice(None),
+        cache_permute_indices,
+    )
+
+    # A random top-k per row, a quarter of it on this rank on average.
+    topk_ids = (
+        torch.rand((num_tokens, num_experts), device=device)
+        .argsort(dim=-1)[:, :top_k]
+        .to(torch.int32)
+    )
+    expert_weights = torch.rand((num_tokens, top_k), device=device) + 0.5
+    expert_weights = expert_weights / expert_weights.sum(-1, keepdim=True)
+    if not unpacked:
+        expert_weights = expert_weights.to(torch.bfloat16)
+    if num_active > 0:
+        # The last live row routes to experts 0 .. top_k-1, all on another rank.
+        topk_ids[num_active - 1] = torch.arange(top_k, device=device, dtype=torch.int32)
+    # Padding rows inside the live prefix name no expert.
+    topk_ids[list(padding_rows)] = -1
+    # Stale rows beyond the live prefix route to a local expert; they must not be read.
+    topk_ids[num_active:] = local_expert_offset
+
+    common = dict(
+        topk_ids=(
+            (topk_ids, expert_weights)
+            if unpacked
+            else pack_topk_for_routed_moe(topk_ids, expert_weights)
+        ),
+        hidden_states=hidden_states,
+        num_experts=num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=intermediate_size,
+        local_expert_offset=local_expert_offset,
+        local_num_experts=local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.Renormalize.value,
+        enable_pdl=True,
+        activation_type=ActivationType.ClampedRelu2.value,
+        gemm1_clamp_limit=clamp_limit,
+        num_active_tokens=torch.tensor([num_active], dtype=torch.int32, device=device),
+        **kernel_kwargs,
+    )
+
+    def call(output, **overrides):
+        if isinstance(output, torch.dtype):
+            output = torch.full(
+                (num_tokens, hidden_size), _NAT_FILL, dtype=output, device=device
+            )
+        result = trtllm_bf16_routed_moe(output=output, **dict(common, **overrides))
+        assert result is output
+        return output
+
+    call.topk_ids, call.expert_weights = topk_ids, expert_weights
+
+    def reference():
+        local_ids = topk_ids.long() - local_expert_offset
+        is_local = (local_ids >= 0) & (local_ids < local_num_experts)
+        limits = clamp_limit[local_ids.clamp(0, local_num_experts - 1)].unsqueeze(-1)
+        fc1 = 0.5 * hidden_states.float().unsqueeze(1)
+        activated = (limits * torch.tanh(fc1.relu() / limits)).square()
+        weights = (expert_weights.float() * is_local).unsqueeze(-1)
+        return 0.25 * (activated * weights).sum(1)
+
+    return call, reference, common["num_active_tokens"], clamp_limit
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_active,use_autotune",
+    [(64, 40, False), (1024, 700, False), (1024, 700, True), (64, 0, False)],
+)
+def test_bf16_routed_clamped_relu2_num_active_tokens(
+    num_tokens, num_active, use_autotune, cache_permute_indices
+):
+    """Routed BF16 MoE with ClampedRelu2 and a device token count: the live rows equal the
+    analytic clamped result with one limit per local expert, a live row without a local
+    expert is zero, the rows at or beyond the count keep their fill, and the fp32 output is
+    the bf16 output before its final rounding. The sizes are those of
+    test_fp8_block_scale_routed_num_active_tokens: both finalize kernels, the tuner's runner
+    with the count, and a zero count."""
+    _skip_unless_sm100_family()
+    call, reference, _, _ = _bf16_clamped_relu2_num_active_tokens_case(
+        num_tokens, num_active, cache_permute_indices
+    )
+    with autotune(True) if use_autotune else nullcontext():
+        out_bf16, out_fp32 = call(torch.bfloat16), call(torch.float32)
+    torch.cuda.synchronize()
+    n, expected = num_active, reference()[:num_active]
+    for out in (out_bf16, out_fp32):
+        torch.testing.assert_close(out[:n].float(), expected, rtol=0.01, atol=1e-4)
+        if n > 0:
+            assert torch.equal(out[n - 1], torch.zeros_like(out[n - 1])), (
+                "live row without a local expert"
+            )
+        assert torch.equal(out[n:], torch.full_like(out[n:], _NAT_FILL)), (
+            "rows past the count written"
+        )
+    assert torch.equal(out_fp32[:n].to(torch.bfloat16), out_bf16[:n])
+
+
+def test_bf16_routed_clamped_relu2_num_active_tokens_cuda_graph_replay(
+    cache_permute_indices,
+):
+    """One captured graph reads the clamp limits and the count on the device at each replay.
+    With the limits halved in place the replay equals the eager bounded call and the analytic
+    result; with the limits halved again and the count lowered, the rows below the new count
+    follow, the rows between the two counts keep the first replay's values and the rows past
+    the first count keep the fill."""
+    _skip_unless_sm100_family()
+    num_tokens, first, second = 1024, 700, 300
+    call, reference, count, clamp_limit = _bf16_clamped_relu2_num_active_tokens_case(
+        num_tokens, first, cache_permute_indices
+    )
+    out = call(torch.float32)
+    call(out)  # runner construction and allocator warm-up outside the capture
+    torch.cuda.synchronize()
+    out.fill_(_NAT_FILL)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call(out)
+    torch.cuda.synchronize()
+
+    clamp_limit.mul_(0.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, call(torch.float32))
+    torch.testing.assert_close(out[:first], reference()[:first], rtol=0.01, atol=1e-4)
+    after_first = out.clone()
+
+    clamp_limit.mul_(0.5)
+    count.fill_(second)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out[:second], call(torch.float32)[:second])
+    assert torch.equal(out[second:], after_first[second:])
+
+
+def _bf16_clamped_relu2_case_workspace(num_tokens):
+    """A caller-owned workspace for ``_bf16_clamped_relu2_num_active_tokens_case`` at
+    ``num_tokens`` rows, sized by the library and filled with a pattern no launch may rely on."""
+    nbytes = trtllm_fused_moe_workspace_size(
+        num_tokens,
+        512,
+        512,
+        64,
+        8,
+        quant_mode="bf16",
+        local_num_experts=16,
+        activation_type=ActivationType.ClampedRelu2.value,
+        device=torch.device("cuda:0"),
+    )
+    return torch.full((nbytes,), 0xFF, dtype=torch.uint8, device="cuda:0")
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_active", [(64, 40), (1024, 700), (8192, 5000), (64, 0)]
+)
+def test_bf16_routed_clamped_relu2_num_active_tokens_unpacked_workspace(
+    num_tokens, num_active, cache_permute_indices
+):
+    """The form a caller with a fixed token buffer uses: unpacked routing (int32 ids, fp32
+    weights), a device token count, the clamped activation and a caller-owned workspace in one
+    call. The live rows equal the analytic result; a live row whose ids are all -1 and a live
+    row without a local expert are zero; rows at or beyond the count keep their fill; the
+    result is the one without the workspace, bit for bit; the launch allocates nothing; the
+    fp32 weights reach the output unrounded, and with bf16-valued weights the result is the
+    packed form's. The sizes take three routing paths under the count: one block, a cluster
+    and the cooperative kernel."""
+    _skip_unless_sm100_family()
+    padding_rows = tuple(row for row in (3, 17) if row < num_active - 1)
+    call, reference, _, _ = _bf16_clamped_relu2_num_active_tokens_case(
+        num_tokens,
+        num_active,
+        cache_permute_indices,
+        unpacked=True,
+        padding_rows=padding_rows,
+    )
+    workspace = _bf16_clamped_relu2_case_workspace(num_tokens)
+    plain = call(torch.float32)
+    out = call(torch.float32, workspace_buffer=workspace)
+    torch.cuda.synchronize()
+
+    n, expected = num_active, reference()[:num_active]
+    torch.testing.assert_close(out[:n], expected, rtol=0.01, atol=1e-4)
+    for row in padding_rows:
+        assert torch.equal(out[row], torch.zeros_like(out[row])), "live row of -1 ids"
+    if n > 0:
+        assert torch.equal(out[n - 1], torch.zeros_like(out[n - 1])), (
+            "live row without a local expert"
+        )
+    assert torch.equal(out[n:], torch.full_like(out[n:], _NAT_FILL)), (
+        "rows past the count written"
+    )
+    assert torch.equal(out, plain), "the workspace changed the result"
+
+    # With the output and the workspace given, the launch carves all of its scratch.
+    workspace.fill_(0xFF)
+    out.fill_(_NAT_FILL)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    call(out, workspace_buffer=workspace)
+    torch.cuda.synchronize()
+    grown = torch.cuda.max_memory_allocated() - before
+    assert grown == 0, f"the launch allocated {grown} bytes beside the workspace"
+    assert torch.equal(out, plain)
+
+    if n > 0:
+        # The weights rounded to bf16 give the packed form's result, not the fp32 weights'.
+        ids, rounded = call.topk_ids, call.expert_weights.to(torch.bfloat16)
+        out_rounded = call(torch.float32, topk_ids=(ids, rounded.float()))
+        out_packed = call(
+            torch.float32, topk_ids=pack_topk_for_routed_moe(ids, rounded)
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_rounded, out_packed, rtol=1e-6, atol=1e-7)
+        assert not torch.equal(out[:n], out_rounded[:n]), (
+            "the fp32 weights were rounded"
+        )
+
+
+def test_bf16_routed_clamped_relu2_unpacked_workspace_count_graph_replay(
+    cache_permute_indices,
+):
+    """One captured graph of the unpacked form with a caller-owned workspace reads the ids,
+    the weights and the count on the device at each replay and keeps nothing in the
+    workspace: after new routing is written in place, the count is lowered and the workspace
+    is overwritten, the rows below the new count equal the eager call without a workspace
+    and the analytic result, and the other rows keep what they held."""
+    _skip_unless_sm100_family()
+    num_tokens, first, second = 8192, 5000, 1300
+    call, reference, count, _ = _bf16_clamped_relu2_num_active_tokens_case(
+        num_tokens, first, cache_permute_indices, unpacked=True, padding_rows=(3, 17)
+    )
+    workspace = _bf16_clamped_relu2_case_workspace(num_tokens)
+    out = call(torch.float32, workspace_buffer=workspace)
+    call(out, workspace_buffer=workspace)  # warm-up outside the capture
+    torch.cuda.synchronize()
+    out.fill_(_NAT_FILL)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call(out, workspace_buffer=workspace)
+    torch.cuda.synchronize()
+
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, call(torch.float32))
+    torch.testing.assert_close(out[:first], reference()[:first], rtol=0.01, atol=1e-4)
+    after_first = out.clone()
+
+    ids, weights = call.topk_ids, call.expert_weights
+    ids[:second] = ids[:second].flip(0)
+    weights[:second] = weights[:second].flip(0)
+    count.fill_(second)
+    workspace.fill_(0x5A)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out[:second], call(torch.float32)[:second])
+    torch.testing.assert_close(out[:second], reference()[:second], rtol=0.01, atol=1e-4)
+    assert torch.equal(out[second:], after_first[second:])
+
+
+def test_bf16_routed_clamped_relu2_num_active_tokens_rejections(cache_permute_indices):
+    """The count is validated before any kernel work."""
+    _skip_unless_sm100_family()
+    call, _, count, _ = _bf16_clamped_relu2_num_active_tokens_case(
+        64, 40, cache_permute_indices
+    )
+    for bad_count, what in (
+        (count.cpu(), "device"),
+        (count.to(torch.int64), "dtype"),
+        (count.repeat(2), "shape"),
+    ):
+        with pytest.raises(ValueError, match=f"Invalid {what} of num_active_tokens"):
+            call(torch.bfloat16, num_active_tokens=bad_count)
